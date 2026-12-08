@@ -140,9 +140,6 @@ python3 scripts/apk_ad_remover.py run ./apks/app.xapk \
 
 </details>
 
-> [!WARNING]
-> **Personal use only.** This skill is intended strictly for personal, educational, and own-device testing on APKs you own or have rights to modify. It does not bypass DRM, paid licenses, in-app purchases, or signature/integrity verification.
-
 ## License
 
 [MIT](LICENSE)
