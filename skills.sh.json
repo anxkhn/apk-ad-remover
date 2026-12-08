@@ -1,0 +1,13 @@
+{
+  "$schema": "https://skills.sh/schemas/skills.sh.schema.json",
+  "notGrouped": "bottom",
+  "groupings": [
+    {
+      "title": "Android APK Utilities",
+      "description": "Script-driven APK ad removal with split-APK (.xapk/.apks/.apkm) merging, regex verification, signature-check detection, and v1/v2/v3 signing.",
+      "skills": [
+        "apk-ad-remover"
+      ]
+    }
+  ]
+}
