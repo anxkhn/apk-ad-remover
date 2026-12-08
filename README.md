@@ -1,6 +1,6 @@
 # apk-ad-remover
 
-[![skills.sh](https://skills.sh/b/anxkhn/apk-ad-remover)](https://skills.sh/anxkhn/apk-ad-remover)
+[![skills.sh](https://img.shields.io/badge/skills.sh-apk--ad--remover-000000?style=flat)](https://skills.sh/anxkhn/apk-ad-remover)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 An Agent Skill for **OpenCode**, **Claude Code**, **Cursor**, **Codex**, and other `skills.sh`-compatible coding agents that strips ads from user-owned Android APKs (and split bundles `.xapk`, `.apks`, `.apkm`) using minimal dependencies (`apktool`, Java, `APKEditor`, `uber-apk-signer`, and pure Python 3 stdlib scripts).
