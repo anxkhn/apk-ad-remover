@@ -16,21 +16,27 @@ Or copy this directory into `~/.config/opencode/skills/apk-ad-remover`.
 - Java 17+ (`brew install openjdk@21` on macOS, `openjdk-21-jre-headless` on Linux)
 - `apktool` 2.8+ (`brew install apktool`)
 - `adb` (optional, for USB installation)
-- Network access on first run to fetch and SHA-256 verify `uber-apk-signer-1.3.0.jar` into `~/.cache/apk-ad-remover/`
+- Network access on first run to fetch and SHA-256 verify `APKEditor-1.4.9.jar` and `uber-apk-signer-1.3.0.jar` into `~/.cache/apk-ad-remover/`
 
 ## Usage
 
 ```bash
-# 1. Verify minimal dependencies and fetch uber-apk-signer
+# 1. Verify minimal dependencies and cache APKEditor + uber-apk-signer
 python3 scripts/apk_ad_remover.py check-deps
 
-# 2. Run end-to-end (decompile, scan, patch, verify, build, sign, cleanup)
-python3 scripts/apk_ad_remover.py run path/to/app.apk \
+# 2. Optional: download latest split bundle (.xapk) or standalone .apk
+python3 scripts/apk_ad_remover.py download com.mobond.mindicator --output-dir ./apks
+
+# 3. Run end-to-end (auto-merges .xapk/.apks/.apkm, decompiles, patches, verifies, builds, signs, cleans up)
+python3 scripts/apk_ad_remover.py run path/to/app.xapk \
   --output path/to/app_no-ads-signed.apk \
   --cleanup
 ```
 
 ## What it does
+
+- Automatically detects and merges split APK bundles (`.xapk`, `.apks`, `.apkm`, or a directory of split `.apk` files) into one standalone `.apk` via `REAndroid/APKEditor` before patching.
+- Prefers APKPure's `/b/XAPK/` endpoint when downloading so split apps include all ABI/DPI/locale splits (and falls back automatically to `.apk` for non-split apps).
 
 - Uses all available CPU cores (`os.cpu_count()`) for `apktool -j` and parallel Python `ProcessPoolExecutor` smali patching/verification.
 - Disables ad SDK components in `AndroidManifest.xml` (never disabling `MAIN`/`LAUNCHER` activities) and removes `AD_ID` permission.

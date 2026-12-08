@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Unified, verbose, multi-core, fault-tolerant APK ad-removal pipeline.
 
+Supports standalone .apk files AND split APK bundles (.xapk, .apks, .apkm, or a
+directory of split .apk files) via REAndroid/APKEditor.
+
 Subcommands:
-  check-deps  Verify minimal tooling (python3, java, apktool, signer, optional adb)
-  download    Download latest APK by Android package ID (via APKPure)
+  check-deps  Verify minimal tooling (python3, java, apktool, APKEditor, signer, optional adb)
+  download    Download latest bundle/APK by package ID (prefers /b/XAPK/ on APKPure)
+  merge       Merge a split APK bundle (.xapk/.apks/.apkm/dir) into one standalone .apk
   decompile   Decompile an APK with apktool using all available CPU cores
   patch       Apply ad-removal patches in parallel across CPU cores
   verify      Run regex verification engine & signature-check detector
   build       Recompile with apktool (-j CPUs), zipalign + sign (v1/v2/v3), verify
   install     Check adb devices and print/run uninstall + install steps
   cleanup     Safely remove an owned apktool decompiled workdir
-  run         Execute the full end-to-end pipeline in one command
+  run         Execute the full end-to-end pipeline (auto-merges split APKs)
 
 Exit codes:
   0 = Success / PASS (zero known blocking ad matches remain)
-  2 = Tool, dependency, usage, download, decompile, build, or install error
+  2 = Tool, dependency, usage, download, merge, decompile, build, or install error
   3 = Possible signature/integrity verification detected (ask user before proceeding)
   4 = Blocking ad findings remain after patching
 
@@ -54,8 +58,25 @@ UBER_SIGNER_URL = (
 )
 UBER_SIGNER_SHA256 = "e1299fd6fcf4da527dd53735b56127e8ea922a321128123b9c32d619bba1d835"
 
+APKEDITOR_VERSION = "1.4.9"
+APKEDITOR_JAR = CACHE_DIR / f"APKEditor-{APKEDITOR_VERSION}.jar"
+APKEDITOR_URL = (
+    f"https://github.com/REAndroid/APKEditor/releases/download/"
+    f"V{APKEDITOR_VERSION}/APKEditor-{APKEDITOR_VERSION}.jar"
+)
+APKEDITOR_SHA256 = "a9cd40df818845456be6d696de6110c89edf4b0a0580cb83438ed6b25a366e67"
+
 PACKAGE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
-SAFE_APK_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.apk$")
+SAFE_ARCHIVE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:apk|xapk|apks|apkm)$", re.IGNORECASE)
+
+SPLIT_FORMATS = {
+    "xapk",
+    "apks_bundletool",
+    "apks_sai",
+    "apkm",
+    "split_bundle_generic",
+    "split_dir",
+}
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import patch_ads  # noqa: E402
@@ -93,36 +114,95 @@ def run_cmd(cmd: list[str], stage: str, check: bool = True) -> subprocess.Comple
     return proc
 
 
-def ensure_uber_signer(auto_download: bool = True) -> Path | None:
-    if UBER_SIGNER_JAR.exists():
-        digest = sha256_file(UBER_SIGNER_JAR)
-        if digest == UBER_SIGNER_SHA256:
-            return UBER_SIGNER_JAR
-        log("deps", f"Checksum mismatch on {UBER_SIGNER_JAR}, re-downloading...")
-        UBER_SIGNER_JAR.unlink(missing_ok=True)
+def detect_apk_format(path: Path) -> str:
+    """Detect standalone APK vs split APK bundle/directory without trusting extension."""
+    if path.is_dir():
+        apks = list(path.glob("*.apk"))
+        return "split_dir" if apks else "unknown_dir"
+    if not path.is_file():
+        return "missing"
+    if not zipfile.is_zipfile(path):
+        return "not_zip_or_encrypted_apkm"
+
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+
+    if "AndroidManifest.xml" in names:
+        return "apk"
+    if "manifest.json" in names:
+        return "xapk"
+    if "toc.pb" in names:
+        return "apks_bundletool"
+    if "meta.sai_v2.json" in names or "meta.sai_v1.json" in names:
+        return "apks_sai"
+    if "info.json" in names:
+        return "apkm"
+
+    inner_apks = [
+        n for n in names
+        if n.lower().endswith(".apk") and ("/" not in n or n.startswith("splits/"))
+    ]
+    if inner_apks:
+        return "split_bundle_generic"
+    return "unknown_zip"
+
+
+def ensure_cached_jar(
+    jar_path: Path,
+    url: str,
+    expected_sha256: str,
+    label: str,
+    auto_download: bool = True,
+) -> Path | None:
+    if jar_path.exists():
+        digest = sha256_file(jar_path)
+        if digest == expected_sha256:
+            return jar_path
+        log("deps", f"Checksum mismatch on {jar_path}, re-downloading...")
+        jar_path.unlink(missing_ok=True)
 
     if not auto_download:
         return None
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    log("deps", f"Downloading uber-apk-signer {UBER_SIGNER_VERSION} -> {UBER_SIGNER_JAR}")
-    req = urllib.request.Request(UBER_SIGNER_URL, headers={"User-Agent": "apk-ad-remover/1.1"})
-    fd, tmp_name = tempfile.mkstemp(dir=CACHE_DIR, prefix=".uber-apk-signer-", suffix=".tmp")
+    log("deps", f"Downloading {label} -> {jar_path}")
+    req = urllib.request.Request(url, headers={"User-Agent": "apk-ad-remover/1.2"})
+    fd, tmp_name = tempfile.mkstemp(dir=CACHE_DIR, prefix=f".{jar_path.stem}-", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp, os.fdopen(fd, "wb") as out:
+        with urllib.request.urlopen(req, timeout=120) as resp, os.fdopen(fd, "wb") as out:
             shutil.copyfileobj(resp, out)
         digest = sha256_file(tmp_path)
-        if digest != UBER_SIGNER_SHA256:
+        if digest != expected_sha256:
             raise RuntimeError(
-                f"SHA-256 verification failed for uber-apk-signer: got {digest}, expected {UBER_SIGNER_SHA256}"
+                f"SHA-256 verification failed for {label}: got {digest}, expected {expected_sha256}"
             )
-        os.replace(tmp_path, UBER_SIGNER_JAR)
+        os.replace(tmp_path, jar_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
-    log("deps", f"Verified uber-apk-signer SHA-256: {digest}")
-    return UBER_SIGNER_JAR
+    log("deps", f"Verified {label} SHA-256: {digest}")
+    return jar_path
+
+
+def ensure_uber_signer(auto_download: bool = True) -> Path | None:
+    return ensure_cached_jar(
+        UBER_SIGNER_JAR,
+        UBER_SIGNER_URL,
+        UBER_SIGNER_SHA256,
+        f"uber-apk-signer {UBER_SIGNER_VERSION}",
+        auto_download=auto_download,
+    )
+
+
+def ensure_apkeditor(auto_download: bool = True) -> Path | None:
+    return ensure_cached_jar(
+        APKEDITOR_JAR,
+        APKEDITOR_URL,
+        APKEDITOR_SHA256,
+        f"APKEditor {APKEDITOR_VERSION}",
+        auto_download=auto_download,
+    )
 
 
 def validate_safe_workdir(workdir: Path, input_apk: Path | None = None, allow_existing_owned: bool = True) -> Path:
@@ -148,7 +228,7 @@ def validate_safe_workdir(workdir: Path, input_apk: Path | None = None, allow_ex
     return resolved
 
 
-def cmd_check_deps(auto_download_signer: bool = True) -> int:
+def cmd_check_deps(auto_download: bool = True) -> int:
     log("deps", f"Checking minimal dependencies (CPUs detected: {default_jobs()})...")
     missing: list[str] = []
 
@@ -178,12 +258,19 @@ def cmd_check_deps(auto_download_signer: bool = True) -> int:
     signer_ok = False
     if java_path:
         try:
-            jar = ensure_uber_signer(auto_download=auto_download_signer)
+            jar = ensure_uber_signer(auto_download=auto_download)
             if jar:
                 log("deps", f"OK uber-apk-signer: {jar} (bundled zipalign + v1/v2/v3 apksigner)")
                 signer_ok = True
         except Exception as exc:
             log("deps", f"WARN uber-apk-signer unavailable: {exc}")
+
+        try:
+            ed_jar = ensure_apkeditor(auto_download=auto_download)
+            if ed_jar:
+                log("deps", f"OK APKEditor: {ed_jar} (split APK merger for .xapk/.apks/.apkm)")
+        except Exception as exc:
+            log("deps", f"WARN APKEditor unavailable (only needed for split APKs): {exc}")
 
     if not signer_ok and apksigner_path and zipalign_path and keytool_path:
         log("deps", f"OK fallback signer: {apksigner_path}, {zipalign_path}, {keytool_path}")
@@ -206,46 +293,66 @@ def cmd_check_deps(auto_download_signer: bool = True) -> int:
 
 
 def cmd_download(package_id: str, output_dir: Path, force: bool = False) -> Path:
+    """Download latest bundle or APK from APKPure, preferring /b/XAPK/ so split APKs are complete."""
     if not PACKAGE_ID_RE.match(package_id):
         raise ValueError(f"Invalid Android package ID: {package_id!r}")
 
     out_dir = output_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    url = f"https://d.apkpure.net/b/APK/{package_id}?version=latest"
-    log("download", f"Fetching latest APK for {package_id} from {url}")
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-            )
-        },
-    )
-
+    # /b/XAPK/ returns the full split bundle (.xapk) when an app is split and
+    # automatically falls back to a standalone .apk when the app is not split.
+    url = f"https://d.apkpure.net/b/XAPK/{package_id}?version=latest"
+    log("download", f"Fetching latest package for {package_id} from {url}")
     fd, tmp_name = tempfile.mkstemp(dir=out_dir, prefix=f".{package_id}_", suffix=".tmp")
+    os.close(fd)
     tmp_path = Path(tmp_name)
-    chosen_name = f"{package_id}_latest.apk"
+    raw_suggested_name = ""
+    ua = (
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    )
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp, os.fdopen(fd, "wb") as out:
-            cd = resp.headers.get("Content-Disposition", "")
-            if "filename=" in cd:
-                raw_name = cd.split("filename=", 1)[1].split(";", 1)[0].strip().strip('"').strip("'")
-                base = Path(urllib.parse.unquote(raw_name)).name
-                cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base)
-                if SAFE_APK_NAME_RE.match(cleaned):
-                    chosen_name = cleaned
-            shutil.copyfileobj(resp, out)
+        curl_bin = shutil.which("curl")
+        if curl_bin:
+            hdr_fd, hdr_name = tempfile.mkstemp(dir=out_dir, prefix=".hdr_", suffix=".tmp")
+            os.close(hdr_fd)
+            hdr_path = Path(hdr_name)
+            try:
+                run_cmd(
+                    [curl_bin, "-fL", "-sS", "-A", ua, "-D", str(hdr_path), "-o", str(tmp_path), url],
+                    stage="download",
+                )
+                for line in hdr_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.lower().startswith("content-disposition:") and "filename=" in line:
+                        raw_suggested_name = (
+                            line.split("filename=", 1)[1].split(";", 1)[0].strip().strip('"').strip("'")
+                        )
+            finally:
+                hdr_path.unlink(missing_ok=True)
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": ua})
+            with urllib.request.urlopen(req, timeout=180) as resp, tmp_path.open("wb") as out:
+                cd = resp.headers.get("Content-Disposition", "")
+                if "filename=" in cd:
+                    raw_suggested_name = cd.split("filename=", 1)[1].split(";", 1)[0].strip().strip('"').strip("'")
+                shutil.copyfileobj(resp, out)
+
+        fmt = detect_apk_format(tmp_path)
+        if fmt not in ("apk", *SPLIT_FORMATS):
+            raise RuntimeError(f"Downloaded file is not a valid APK or split bundle (detected: {fmt})")
 
         with zipfile.ZipFile(tmp_path, "r") as zf:
             bad = zf.testzip()
             if bad is not None:
-                raise RuntimeError(f"Corrupt ZIP entry in downloaded APK: {bad}")
-            if "AndroidManifest.xml" not in zf.namelist():
-                raise RuntimeError(
-                    "Downloaded file is not a standalone APK (missing AndroidManifest.xml; "
-                    "it may be an XAPK/split bundle). Obtain a standalone APK manually."
-                )
+                raise RuntimeError(f"Corrupt ZIP entry in downloaded archive: {bad}")
+
+        ext = ".apk" if fmt == "apk" else ".xapk"
+        chosen_name = f"{package_id}_latest{ext}"
+        if raw_suggested_name:
+            base = Path(urllib.parse.unquote(raw_suggested_name)).name
+            cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+            if SAFE_ARCHIVE_NAME_RE.match(cleaned):
+                chosen_name = cleaned
 
         out_path = (out_dir / chosen_name).resolve()
         if out_path.parent != out_dir:
@@ -258,8 +365,71 @@ def cmd_download(package_id: str, output_dir: Path, force: bool = False) -> Path
         raise
 
     size_mb = out_path.stat().st_size / (1024 * 1024)
-    log("download", f"Saved {out_path} ({size_mb:.2f} MB, SHA-256: {sha256_file(out_path)})")
+    log("download", f"Saved {out_path} (format: {fmt}, {size_mb:.2f} MB, SHA-256: {sha256_file(out_path)})")
     return out_path
+
+
+def cmd_merge(input_path: Path, output_apk: Path, extract_native_libs: str = "true") -> Path:
+    """Merge a split APK bundle (.xapk/.apks/.apkm) or split folder into a single standalone .apk."""
+    fmt = detect_apk_format(input_path)
+    if fmt == "apk":
+        log("merge", f"Input is already a standalone APK: {input_path}")
+        shutil.copy2(input_path, output_apk)
+        return output_apk
+    if fmt not in SPLIT_FORMATS:
+        raise ValueError(f"Input is not a supported split APK bundle or directory (detected: {fmt}): {input_path}")
+
+    editor_jar = ensure_apkeditor(auto_download=True)
+    if not editor_jar:
+        raise RuntimeError("APKEditor JAR is required to merge split APKs.")
+
+    out_resolved = output_apk.resolve()
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+
+    # Copy archive into a writable temp dir before invoking APKEditor so its
+    # sibling tmp_<hex> extraction never fails on read-only source directories.
+    with tempfile.TemporaryDirectory(prefix="apk_merge_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        if input_path.is_file():
+            staged_input = tmp_dir / input_path.name
+            shutil.copy2(input_path, staged_input)
+        else:
+            staged_input = input_path.resolve()
+
+        merged_tmp = tmp_dir / "merged.apk"
+        run_cmd(
+            [
+                "java",
+                "-jar",
+                str(editor_jar),
+                "m",
+                "-i",
+                str(staged_input),
+                "-o",
+                str(merged_tmp),
+                "-f",
+                "-clean-meta",
+                "-extractNativeLibs",
+                extract_native_libs,
+            ],
+            stage="merge",
+        )
+        if not merged_tmp.is_file():
+            raise RuntimeError("APKEditor did not produce a merged APK (the bundle may be protected or empty).")
+
+        merged_fmt = detect_apk_format(merged_tmp)
+        if merged_fmt != "apk":
+            raise RuntimeError(f"Merged output is not a valid standalone APK (detected: {merged_fmt})")
+        with zipfile.ZipFile(merged_tmp, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                raise RuntimeError(f"Corrupt ZIP entry in merged APK: {bad}")
+
+        shutil.copy2(merged_tmp, out_resolved)
+
+    size_mb = out_resolved.stat().st_size / (1024 * 1024)
+    log("merge", f"Merged {fmt} -> {out_resolved} ({size_mb:.2f} MB, SHA-256: {sha256_file(out_resolved)})")
+    return out_resolved
 
 
 def cmd_decompile(apk_path: Path, workdir: Path, jobs: int) -> Path:
@@ -489,70 +659,40 @@ def cmd_cleanup(workdir: Path) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     jobs = max(1, args.jobs or default_jobs())
-    if cmd_check_deps(auto_download_signer=True) != 0:
+    if cmd_check_deps(auto_download=True) != 0:
         return 2
 
-    apk_path = Path(args.apk).resolve()
-    if args.workdir:
-        workdir = Path(args.workdir)
-    else:
-        workdir = Path(tempfile.mkdtemp(prefix=f"apk_ad_remover_{apk_path.stem}_"))
+    raw_input = Path(args.apk).resolve()
+    fmt = detect_apk_format(raw_input)
+    log("input", f"Detected input format: {fmt} ({raw_input})")
 
-    if args.output:
-        output_apk = Path(args.output).resolve()
-    else:
-        output_apk = apk_path.with_name(f"{apk_path.stem}_no-ads-signed.apk")
+    merged_temp_dir: tempfile.TemporaryDirectory | None = None
+    try:
+        if fmt in SPLIT_FORMATS:
+            merged_temp_dir = tempfile.TemporaryDirectory(prefix="apk_merged_input_")
+            merged_apk = Path(merged_temp_dir.name) / f"{raw_input.stem}_merged.apk"
+            apk_path = cmd_merge(raw_input, merged_apk)
+        elif fmt == "apk":
+            apk_path = raw_input
+        else:
+            raise ValueError(f"Unsupported input format ({fmt}): {raw_input}")
 
-    patterns = patch_ads.load_patterns(args.patterns)
+        if args.workdir:
+            workdir = Path(args.workdir)
+        else:
+            workdir = Path(tempfile.mkdtemp(prefix=f"apk_ad_remover_{raw_input.stem}_"))
 
-    safe_workdir = cmd_decompile(apk_path, workdir, jobs=jobs)
+        if args.output:
+            output_apk = Path(args.output).resolve()
+        else:
+            output_apk = raw_input.with_name(f"{raw_input.stem}_no-ads-signed.apk")
 
-    log("verify:before", f"Running baseline ad & signature-check scan ({jobs} workers)...")
-    before = verify_ads.verify_apk_dir(
-        safe_workdir,
-        patterns,
-        strict_app_calls=False,
-        extra_urls=args.extra_url,
-        extra_stubs=args.stub_method,
-        extra_components=args.disable_component,
-        jobs=jobs,
-    )
-    log(
-        "verify:before",
-        f"Baseline blocking findings: {before['blocking_findings']} | counts: {json.dumps(before['counts'])}",
-    )
+        patterns = patch_ads.load_patterns(args.patterns)
 
-    if before["signature_verification_detected"] and not args.proceed_on_sig_check:
-        sig_hits = before["findings"]["signature_checks"]
-        log("sig-check", f"WARNING: Detected {len(sig_hits)} possible signature/integrity check(s):")
-        for hit in sig_hits[:10]:
-            log("sig-check", f"  - {hit['file']}:{hit['line']} -> {hit['detail']}")
-        log(
-            "sig-check",
-            "Re-signing this APK with a new certificate may cause the app to fail or refuse to run.",
-        )
-        log(
-            "sig-check",
-            "Ask the user whether they still want to proceed. If confirmed, re-run with --proceed-on-sig-check.",
-        )
-        return 3
+        safe_workdir = cmd_decompile(apk_path, workdir, jobs=jobs)
 
-    for pass_num in range(1, args.max_passes + 1):
-        log("patch", f"Applying ad-removal pass {pass_num}/{args.max_passes} ({jobs} workers)...")
-        p_stats = patch_ads.patch_apk_dir(
-            safe_workdir,
-            patterns,
-            dry_run=False,
-            verbose=args.verbose,
-            extra_urls=args.extra_url,
-            extra_stubs=args.stub_method,
-            extra_components=args.disable_component,
-            jobs=jobs,
-        )
-        log("patch", f"Pass {pass_num} summary: {json.dumps(p_stats)}")
-
-        log("verify:after", f"Running verification engine after pass {pass_num}...")
-        after = verify_ads.verify_apk_dir(
+        log("verify:before", f"Running baseline ad & signature-check scan ({jobs} workers)...")
+        before = verify_ads.verify_apk_dir(
             safe_workdir,
             patterns,
             strict_app_calls=False,
@@ -561,48 +701,105 @@ def cmd_run(args: argparse.Namespace) -> int:
             extra_components=args.disable_component,
             jobs=jobs,
         )
-        verify_ads.print_report(after, strict_app_calls=False, max_items=15)
-        if after["blocking_findings"] == 0:
-            log("verify:after", "PASS: Zero known blocking ad matches remain!")
-            break
-    else:
-        log("verify:after", "FAIL: Blocking ad findings still remain after max passes.")
         log(
-            "verify:after",
-            "Inspect the [BLOCKING] file:line entries above, patch manually or with overrides, and re-run verify.",
+            "verify:before",
+            f"Baseline blocking findings: {before['blocking_findings']} | counts: {json.dumps(before['counts'])}",
         )
-        return 4
 
-    final_apk = cmd_build(safe_workdir, output_apk, jobs=jobs, input_apk=apk_path)
-    install_rc = cmd_install(
-        final_apk,
-        package_id=before.get("app_package"),
-        auto_install=args.auto_install,
-        serial=args.serial,
-    )
-    if args.cleanup:
-        cmd_cleanup(safe_workdir)
-    else:
-        log("cleanup", f'Workdir kept at {safe_workdir}. Run `cleanup "{safe_workdir}"` to remove it.')
-    return install_rc
+        if before["signature_verification_detected"] and not args.proceed_on_sig_check:
+            sig_hits = before["findings"]["signature_checks"]
+            log("sig-check", f"WARNING: Detected {len(sig_hits)} possible signature/integrity check(s):")
+            for hit in sig_hits[:10]:
+                log("sig-check", f"  - {hit['file']}:{hit['line']} -> {hit['detail']}")
+            log(
+                "sig-check",
+                "Re-signing this APK with a new certificate may cause the app to fail or refuse to run.",
+            )
+            log(
+                "sig-check",
+                "Ask the user whether they still want to proceed. If confirmed, re-run with --proceed-on-sig-check.",
+            )
+            return 3
+
+        for pass_num in range(1, args.max_passes + 1):
+            log("patch", f"Applying ad-removal pass {pass_num}/{args.max_passes} ({jobs} workers)...")
+            p_stats = patch_ads.patch_apk_dir(
+                safe_workdir,
+                patterns,
+                dry_run=False,
+                verbose=args.verbose,
+                extra_urls=args.extra_url,
+                extra_stubs=args.stub_method,
+                extra_components=args.disable_component,
+                jobs=jobs,
+            )
+            log("patch", f"Pass {pass_num} summary: {json.dumps(p_stats)}")
+
+            log("verify:after", f"Running verification engine after pass {pass_num}...")
+            after = verify_ads.verify_apk_dir(
+                safe_workdir,
+                patterns,
+                strict_app_calls=False,
+                extra_urls=args.extra_url,
+                extra_stubs=args.stub_method,
+                extra_components=args.disable_component,
+                jobs=jobs,
+            )
+            verify_ads.print_report(after, strict_app_calls=False, max_items=15)
+            if after["blocking_findings"] == 0:
+                log("verify:after", "PASS: Zero known blocking ad matches remain!")
+                break
+        else:
+            log("verify:after", "FAIL: Blocking ad findings still remain after max passes.")
+            log(
+                "verify:after",
+                "Inspect the [BLOCKING] file:line entries above, patch manually or with overrides, and re-run verify.",
+            )
+            return 4
+
+        final_apk = cmd_build(safe_workdir, output_apk, jobs=jobs, input_apk=raw_input)
+        install_rc = cmd_install(
+            final_apk,
+            package_id=before.get("app_package"),
+            auto_install=args.auto_install,
+            serial=args.serial,
+        )
+        if args.cleanup:
+            cmd_cleanup(safe_workdir)
+        else:
+            log("cleanup", f'Workdir kept at {safe_workdir}. Run `cleanup "{safe_workdir}"` to remove it.')
+        return install_rc
+    finally:
+        if merged_temp_dir is not None:
+            merged_temp_dir.cleanup()
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Unified multi-core APK ad-removal orchestrator."
+        description="Unified multi-core APK ad-removal orchestrator (supports standalone APKs and split bundles)."
     )
     sub = p.add_subparsers(dest="command", required=True)
 
-    sp_deps = sub.add_parser("check-deps", help="Check minimal dependencies and fetch uber-apk-signer")
-    sp_deps.add_argument("--no-download", action="store_true", help="Do not auto-download uber-apk-signer")
+    sp_deps = sub.add_parser("check-deps", help="Check minimal dependencies and cache APKEditor + uber-apk-signer")
+    sp_deps.add_argument("--no-download", action="store_true", help="Do not auto-download cached JAR tools")
 
-    sp_dl = sub.add_parser("download", help="Download latest APK by package ID")
+    sp_dl = sub.add_parser("download", help="Download latest bundle/APK by package ID (prefers /b/XAPK/)")
     sp_dl.add_argument("package_id", help="Android package ID (e.g. com.mobond.mindicator)")
     sp_dl.add_argument("--output-dir", type=Path, default=Path("."), help="Output directory")
     sp_dl.add_argument("--force", action="store_true", help="Overwrite if file already exists")
 
+    sp_mrg = sub.add_parser("merge", help="Merge a split APK bundle (.xapk/.apks/.apkm/dir) into one standalone APK")
+    sp_mrg.add_argument("input", type=Path, help="Input .xapk/.apks/.apkm archive or directory of split .apk files")
+    sp_mrg.add_argument("--output", type=Path, required=True, help="Output merged standalone .apk path")
+    sp_mrg.add_argument(
+        "--extract-native-libs",
+        choices=["true", "false", "manifest", "none"],
+        default="true",
+        help="Control android:extractNativeLibs in merged APK (default: true for 16KB page-size compatibility)",
+    )
+
     sp_dec = sub.add_parser("decompile", help="Decompile APK with apktool")
-    sp_dec.add_argument("apk", type=Path, help="Input APK path")
+    sp_dec.add_argument("apk", type=Path, help="Input standalone APK path")
     sp_dec.add_argument("--workdir", type=Path, required=True, help="New or owned output work directory")
     sp_dec.add_argument("-j", "--jobs", type=int, default=None, help="CPU threads (default: all CPUs)")
 
@@ -641,9 +838,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cln = sub.add_parser("cleanup", help="Remove an owned apktool decompiled workdir")
     sp_cln.add_argument("workdir", type=Path, help="Owned decompiled APK directory")
 
-    sp_run = sub.add_parser("run", help="Run full pipeline end-to-end")
-    sp_run.add_argument("apk", type=Path, help="Input APK path")
-    sp_run.add_argument("--output", type=Path, default=None, help="Output signed APK path")
+    sp_run = sub.add_parser("run", help="Run full pipeline end-to-end (auto-merges split APKs)")
+    sp_run.add_argument("apk", type=Path, help="Input .apk, .xapk, .apks, .apkm, or directory of split .apk files")
+    sp_run.add_argument("--output", type=Path, default=None, help="Output signed standalone .apk path")
     sp_run.add_argument("--workdir", type=Path, default=None, help="New or owned working directory")
     sp_run.add_argument("--patterns", type=Path, default=DEFAULT_PATTERNS)
     sp_run.add_argument("-j", "--jobs", type=int, default=None, help="CPU threads (default: all CPUs)")
@@ -666,9 +863,12 @@ def main() -> int:
 
     try:
         if args.command == "check-deps":
-            return cmd_check_deps(auto_download_signer=not args.no_download)
+            return cmd_check_deps(auto_download=not args.no_download)
         if args.command == "download":
             cmd_download(args.package_id, args.output_dir, force=args.force)
+            return 0
+        if args.command == "merge":
+            cmd_merge(args.input, args.output, extract_native_libs=args.extract_native_libs)
             return 0
         if args.command == "decompile":
             cmd_decompile(args.apk, args.workdir, jobs=max(1, args.jobs or default_jobs()))

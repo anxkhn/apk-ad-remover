@@ -15,7 +15,7 @@ Run steps 1 through 6 in order. Each step explains what it does, the script comm
 
 ### Step 1: Verify minimal tooling
 
-**What this step does:** Confirms that `python3`, `java`, `apktool`, and an APK signer (`uber-apk-signer-1.3.0.jar`, cached and SHA-256 verified in `~/.cache/apk-ad-remover/`) are available, and checks whether optional `adb` is installed.
+**What this step does:** Confirms that `python3`, `java`, `apktool`, `APKEditor-1.4.9.jar` (for merging split `.xapk`/`.apks`/`.apkm` bundles), and `uber-apk-signer-1.3.0.jar` (for zipalign + v1/v2/v3 signing) are available in `~/.cache/apk-ad-remover/`, and checks whether optional `adb` is installed.
 
 ```bash
 python3 "<SKILL_DIR>/scripts/apk_ad_remover.py" check-deps
@@ -27,21 +27,22 @@ python3 "<SKILL_DIR>/scripts/apk_ad_remover.py" check-deps
   - Linux: `sudo apt install openjdk-21-jre-headless` and `apktool` 2.8+
   - Re-run `check-deps` until it exits `0`.
 
-### Step 2: Acquire the APK (skip if the user already provided a local `.apk`)
+### Step 2: Acquire the APK or split bundle (skip if the user already provided a local file)
 
-**What this step does:** Downloads the latest standalone `.apk` for a confirmed Android package ID (for example `com.mobond.mindicator`), validates ZIP integrity and `AndroidManifest.xml`, and saves it safely inside `<target_dir>`.
+**What this step does:** Downloads the latest package for a confirmed Android package ID (for example `com.mobond.mindicator`) from APKPure's `/b/XAPK/` endpoint. That endpoint returns the complete split bundle (`.xapk`) when an app is split and automatically falls back to a standalone `.apk` when the app is not split. It verifies ZIP integrity and saves the file safely inside `<target_dir>`.
 
 ```bash
 python3 "<SKILL_DIR>/scripts/apk_ad_remover.py" download "<package_id>" --output-dir "<target_dir>"
 ```
 
-- **Exit `0`**: Note the printed `.apk` path and move to Step 3.
-- **Exit `2`**: If the remote host returned an XAPK/split bundle instead of a standalone APK, tell the user a standalone `.apk` is required and ask them to provide the `.apk` file path.
+- **Exit `0`**: Note the printed `.xapk` or `.apk` path and move to Step 3.
+- **Exit `2`**: If download fails (for example, package not found on APKPure), ask the user to supply a local `.apk`, `.xapk`, `.apks`, `.apkm`, or directory of split `.apk` files.
 
-### Step 3: Decompile, scan, patch, verify, and build
+### Step 3: Merge splits (if needed), decompile, scan, patch, verify, and build
 
 **What this step does:**
-1. **Decompiles** the APK with `apktool d` into a fresh temporary working directory.
+1. **Detects format & merges splits automatically**: Inspects the input ZIP central directory (ignoring file extension). If the input is a split bundle (`.xapk`, `.apks`, `.apkm`, or a directory of split `.apk` files), merges all splits (`base` + ABI + DPI + locale + feature DEX) into one standalone `.apk` using `APKEditor-1.4.9.jar` (`-clean-meta -extractNativeLibs true`), cleanly merging binary `resources.arsc` and stripping Play split metadata. (You can also run `merge <input> --output <merged.apk>` standalone.)
+2. **Decompiles** the standalone APK with `apktool d` into a fresh temporary working directory.
 2. **Baseline scan** (`verify_ads.py`): inventories active ad manifest components, visible ad layout widgets, hardcoded AdMob unit IDs (`ca-app-pub-<16>/<10>`), ad URLs/service intents, unstubbed ad methods, and possible signature/integrity verification checks (`PairIP`, `PackageInfo.signatures`, `SigningInfo`, Play Integrity, SafetyNet).
 3. **Patches** (`patch_ads.py`):
    - Disables ad `<activity>`, `<service>`, `<receiver>`, and `<provider>` tags in `AndroidManifest.xml` (`android:enabled="false"`, never touching `MAIN`/`LAUNCHER`), removes `AD_ID` permission, and strips Play Bundle `isSplitRequired` / `requiredSplitTypes` attributes so `aapt2` produces an installable standalone APK.
