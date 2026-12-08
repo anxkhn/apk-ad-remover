@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+tools/
+*.jar
+*.keystore
+*.apk
+.DS_Store
